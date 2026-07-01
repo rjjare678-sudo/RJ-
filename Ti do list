@@ -1,0 +1,1510 @@
+import React, { useState, useEffect, useCallback, useMemo, useRef } from "react";
+import {
+  Plus, X, Check, Trash2, Search, ChevronDown, ChevronRight,
+  Clock, Bell, BellOff, Volume2, VolumeX, AlertTriangle,
+  Loader2, Tag, Radio, ListChecks, Mic, MicOff,
+} from "lucide-react";
+
+/* ---------------------------------------------------------------- */
+/* Constants & helpers                                               */
+/* ---------------------------------------------------------------- */
+
+const PRIORITY = {
+  high: { label: "High", color: "#FF5A5F" },
+  medium: { label: "Medium", color: "#FFB020" },
+  low: { label: "Low", color: "#35D07F" },
+};
+
+const PRIORITY_ORDER = { high: 0, medium: 1, low: 2 };
+
+const uid = () =>
+  window.crypto && window.crypto.randomUUID
+    ? window.crypto.randomUUID()
+    : Math.random().toString(36).slice(2) + Date.now().toString(36);
+
+function emptyDraft() {
+  return {
+    id: null,
+    title: "",
+    notes: "",
+    priority: "medium",
+    category: "",
+    dueDate: "",
+    dueTime: "",
+    subtasks: [],
+  };
+}
+
+function rotationFor(id) {
+  let hash = 0;
+  for (let i = 0; i < id.length; i++) {
+    hash = (hash * 31 + id.charCodeAt(i)) % 1000;
+  }
+  return ((hash / 1000) - 0.5) * 0.9;
+}
+
+function formatClock(d) {
+  return d.toLocaleTimeString(undefined, {
+    hour: "2-digit",
+    minute: "2-digit",
+    second: "2-digit",
+    hour12: true,
+  });
+}
+
+function formatClockDate(d) {
+  return d.toLocaleDateString(undefined, {
+    weekday: "long",
+    month: "long",
+    day: "numeric",
+  });
+}
+
+function formatDueLabel(task) {
+  if (!task.dueDate) return null;
+  const d = new Date(`${task.dueDate}T${task.dueTime || "00:00"}`);
+  const todayStr = new Date().toISOString().slice(0, 10);
+  const tmrw = new Date();
+  tmrw.setDate(tmrw.getDate() + 1);
+  const tomorrowStr = tmrw.toISOString().slice(0, 10);
+
+  let dayLabel;
+  if (task.dueDate === todayStr) dayLabel = "Today";
+  else if (task.dueDate === tomorrowStr) dayLabel = "Tomorrow";
+  else dayLabel = d.toLocaleDateString(undefined, { month: "short", day: "numeric" });
+
+  const timeLabel = task.dueTime
+    ? d.toLocaleTimeString(undefined, { hour: "numeric", minute: "2-digit" })
+    : "";
+
+  return timeLabel ? `${dayLabel} · ${timeLabel}` : dayLabel;
+}
+
+function isOverdue(task, now) {
+  if (task.completed || !task.dueDate) return false;
+  const due = new Date(`${task.dueDate}T${task.dueTime || "23:59"}`);
+  return due.getTime() < now.getTime();
+}
+
+function matchesSearch(task, q) {
+  if (!q.trim()) return true;
+  const s = q.trim().toLowerCase();
+  return (
+    task.title.toLowerCase().includes(s) ||
+    (task.notes || "").toLowerCase().includes(s) ||
+    (task.category || "").toLowerCase().includes(s)
+  );
+}
+
+/* ---------------------------------------------------------------- */
+/* Presentational subcomponents (module-level so they don't remount) */
+/* ---------------------------------------------------------------- */
+
+function RadarRing({ pct }) {
+  const r = 16;
+  const c = 2 * Math.PI * r;
+  return (
+    <span className="radar-ring">
+      <svg width="38" height="38" viewBox="0 0 38 38">
+        <circle cx="19" cy="19" r={r} fill="none" stroke="var(--line)" strokeWidth="3.5" />
+        <circle
+          cx="19"
+          cy="19"
+          r={r}
+          fill="none"
+          stroke="var(--green)"
+          strokeWidth="3.5"
+          strokeDasharray={c}
+          strokeDashoffset={c - (c * pct) / 100}
+          strokeLinecap="round"
+          transform="rotate(-90 19 19)"
+        />
+      </svg>
+      <span className="radar-ring-label">{pct}%</span>
+    </span>
+  );
+}
+
+function EmptyState({ onNew }) {
+  return (
+    <div className="empty-state">
+      <Radio size={38} strokeWidth={1.25} />
+      <h2>Nothing on the board.</h2>
+      <p>File a strip to get started.</p>
+      <button type="button" className="btn-primary" onClick={onNew}>
+        <Plus size={16} /> New Strip
+      </button>
+    </div>
+  );
+}
+
+function ToastStack({ toasts }) {
+  return (
+    <div className="toast-stack" role="status" aria-live="polite">
+      {toasts.map((t) => (
+        <div key={t.id} className={`toast toast-${t.tone}`}>
+          {t.message}
+        </div>
+      ))}
+    </div>
+  );
+}
+
+function StripCard({
+  task,
+  cleared,
+  now,
+  expanded,
+  stamping,
+  confirmingDelete,
+  onToggleExpand,
+  onComplete,
+  onUncomplete,
+  onEdit,
+  onDelete,
+  onToggleSubtask,
+}) {
+  const meta = PRIORITY[task.priority] || PRIORITY.medium;
+  const dueLabel = formatDueLabel(task);
+  const overdue = isOverdue(task, now);
+  const hasSubtasks = task.subtasks.length > 0;
+  const doneCount = hasSubtasks ? task.subtasks.filter((s) => s.done).length : 0;
+
+  return (
+    <div
+      className={`strip-card${cleared ? " is-cleared" : ""}${overdue ? " is-overdue" : ""}`}
+      style={{ "--tilt": `${rotationFor(task.id)}deg`, "--tab-color": meta.color }}
+    >
+      <div className="strip-tab">
+        <span className="strip-hole" />
+      </div>
+
+      <div className="strip-body">
+        <div className="strip-top-row">
+          <button
+            type="button"
+            className="strip-title"
+            onClick={() => onEdit(task)}
+            aria-label={`Edit ${task.title}`}
+          >
+            {task.title}
+          </button>
+
+          <div className="strip-actions">
+            <button
+              type="button"
+              className={`icon-btn delete-btn${confirmingDelete ? " confirming" : ""}`}
+              aria-label={confirmingDelete ? `Confirm delete ${task.title}` : `Delete ${task.title}`}
+              onClick={() => onDelete(task.id)}
+            >
+              <Trash2 size={14} />
+            </button>
+            {!cleared ? (
+              <button
+                type="button"
+                className="clear-btn"
+                aria-label={`Clear ${task.title}`}
+                onClick={() => onComplete(task.id)}
+              >
+                <Check size={15} />
+              </button>
+            ) : (
+              <button
+                type="button"
+                className="clear-btn is-checked"
+                aria-label={`Restore ${task.title}`}
+                onClick={() => onUncomplete(task.id)}
+              >
+                <Check size={15} />
+              </button>
+            )}
+          </div>
+        </div>
+
+        <div className="strip-meta-row">
+          {dueLabel && (
+            <span className={`meta-chip${overdue ? " overdue" : ""}`}>
+              {overdue ? <AlertTriangle size={12} /> : <Clock size={12} />} {dueLabel}
+            </span>
+          )}
+          <span className="meta-chip priority-tag" style={{ color: meta.color }}>
+            {meta.label}
+          </span>
+          {task.category && (
+            <span className="meta-chip">
+              <Tag size={12} /> {task.category}
+            </span>
+          )}
+          {hasSubtasks && (
+            <button
+              type="button"
+              className="meta-chip waypoint-toggle"
+              onClick={() => onToggleExpand(task.id)}
+            >
+              {expanded ? <ChevronDown size={12} /> : <ChevronRight size={12} />}
+              <ListChecks size={12} /> {doneCount}/{task.subtasks.length}
+            </button>
+          )}
+        </div>
+
+        {task.notes && <p className="strip-notes">{task.notes}</p>}
+
+        {hasSubtasks && (
+          <div className="waypoint-progress">
+            <div className="waypoint-progress-track">
+              <div
+                className="waypoint-progress-fill"
+                style={{ width: `${(doneCount / task.subtasks.length) * 100}%` }}
+              />
+            </div>
+          </div>
+        )}
+
+        {hasSubtasks && expanded && (
+          <ul className="waypoint-list">
+            {task.subtasks.map((s) => (
+              <li key={s.id}>
+                <button
+                  type="button"
+                  className={`waypoint-check${s.done ? " done" : ""}`}
+                  onClick={() => onToggleSubtask(task.id, s.id)}
+                  aria-label={s.done ? `Mark ${s.text} not done` : `Mark ${s.text} done`}
+                >
+                  {s.done && <Check size={11} />}
+                </button>
+                <span className={s.done ? "done" : ""}>{s.text}</span>
+              </li>
+            ))}
+          </ul>
+        )}
+      </div>
+
+      {stamping && (
+        <div className="stamp" aria-hidden="true">
+          CLEARED
+        </div>
+      )}
+    </div>
+  );
+}
+
+/* ---------------------------------------------------------------- */
+/* Main app                                                           */
+/* ---------------------------------------------------------------- */
+
+export default function TowerApp() {
+  const [loading, setLoading] = useState(true);
+  const [tasks, setTasks] = useState([]);
+  const [now, setNow] = useState(new Date());
+
+  const [soundEnabled, setSoundEnabled] = useState(true);
+  const [voiceEnabled, setVoiceEnabled] = useState(true);
+  const [notifEnabled, setNotifEnabled] = useState(false);
+  const [notifPermission, setNotifPermission] = useState(
+    typeof Notification !== "undefined" ? Notification.permission : "unsupported"
+  );
+
+  const [search, setSearch] = useState("");
+  const [statusFilter, setStatusFilter] = useState("all");
+  const [priorityFilter, setPriorityFilter] = useState(() => new Set());
+  const [clearedOpen, setClearedOpen] = useState(false);
+  const [expandedIds, setExpandedIds] = useState(() => new Set());
+
+  const [panel, setPanel] = useState({ open: false, mode: "new", draft: emptyDraft() });
+  const [stampingId, setStampingId] = useState(null);
+  const [confirmDeleteId, setConfirmDeleteId] = useState(null);
+  const [toasts, setToasts] = useState([]);
+
+  const audioCtxRef = useRef(null);
+  const hasSpokenRef = useRef(false);
+
+  /* ---------- toasts ---------- */
+  const addToast = useCallback((message, tone = "info") => {
+    const id = uid();
+    setToasts((t) => [...t, { id, message, tone }]);
+    setTimeout(() => {
+      setToasts((t) => t.filter((x) => x.id !== id));
+    }, 3800);
+  }, []);
+
+  /* ---------- load from persistent storage ---------- */
+  useEffect(() => {
+    (async () => {
+      try {
+        const res = await window.storage.get("tasks", false);
+        if (res && res.value) setTasks(JSON.parse(res.value));
+      } catch (e) {
+        /* nothing saved yet */
+      }
+      try {
+        const res2 = await window.storage.get("prefs", false);
+        if (res2 && res2.value) {
+          const p = JSON.parse(res2.value);
+          if (typeof p.soundEnabled === "boolean") setSoundEnabled(p.soundEnabled);
+          if (typeof p.notifEnabled === "boolean") setNotifEnabled(p.notifEnabled);
+          if (typeof p.voiceEnabled === "boolean") setVoiceEnabled(p.voiceEnabled);
+        }
+      } catch (e) {
+        /* nothing saved yet */
+      }
+      setLoading(false);
+    })();
+  }, []);
+
+  /* ---------- persist tasks ---------- */
+  useEffect(() => {
+    if (loading) return;
+    (async () => {
+      try {
+        await window.storage.set("tasks", JSON.stringify(tasks), false);
+      } catch (e) {
+        addToast("Changes may not be saved — storage is unavailable.", "error");
+      }
+    })();
+  }, [tasks, loading, addToast]);
+
+  /* ---------- persist prefs ---------- */
+  useEffect(() => {
+    if (loading) return;
+    (async () => {
+      try {
+        await window.storage.set(
+          "prefs",
+          JSON.stringify({ soundEnabled, notifEnabled, voiceEnabled }),
+          false
+        );
+      } catch (e) {
+        /* non-critical */
+      }
+    })();
+  }, [soundEnabled, notifEnabled, voiceEnabled, loading]);
+
+  /* ---------- clock ---------- */
+  useEffect(() => {
+    const id = setInterval(() => setNow(new Date()), 1000);
+    return () => clearInterval(id);
+  }, []);
+
+  /* ---------- chime ---------- */
+  const playChime = useCallback(() => {
+    if (!soundEnabled) return;
+    try {
+      if (!audioCtxRef.current) {
+        const AC = window.AudioContext || window.webkitAudioContext;
+        if (!AC) return;
+        audioCtxRef.current = new AC();
+      }
+      const ctx = audioCtxRef.current;
+      if (ctx.state === "suspended") ctx.resume();
+      const now0 = ctx.currentTime;
+      const notes = [523.25, 659.25, 783.99, 1046.5];
+      notes.forEach((freq, i) => {
+        const osc = ctx.createOscillator();
+        const gain = ctx.createGain();
+        osc.type = "sine";
+        osc.frequency.value = freq;
+        const start = now0 + i * 0.07;
+        gain.gain.setValueAtTime(0, start);
+        gain.gain.linearRampToValueAtTime(0.18, start + 0.015);
+        gain.gain.exponentialRampToValueAtTime(0.0001, start + 0.45);
+        osc.connect(gain);
+        gain.connect(ctx.destination);
+        osc.start(start);
+        osc.stop(start + 0.5);
+      });
+    } catch (e) {
+      /* audio unavailable, fail silently */
+    }
+  }, [soundEnabled]);
+
+  /* ---------- notifications ---------- */
+  const fireNotification = useCallback(
+    (task) => {
+      const body = task.dueTime ? `Due at ${formatDueLabel(task)}` : "Due today";
+      addToast(`Due soon: ${task.title}`, "due");
+      if (notifPermission === "granted" && typeof Notification !== "undefined") {
+        try {
+          new Notification(`Tower — ${task.title}`, { body, silent: false });
+        } catch (e) {
+          /* ignore */
+        }
+      }
+    },
+    [notifPermission, addToast]
+  );
+
+  useEffect(() => {
+    const check = () => {
+      if (!notifEnabled) return;
+      const nowMs = Date.now();
+      setTasks((prev) => {
+        let changed = false;
+        const next = prev.map((t) => {
+          if (t.completed || !t.dueDate || t.notified) return t;
+          const due = new Date(`${t.dueDate}T${t.dueTime || "23:59"}`);
+          const diff = due.getTime() - nowMs;
+          if (diff <= 10 * 60 * 1000 && diff > -60 * 1000) {
+            changed = true;
+            fireNotification(t);
+            return { ...t, notified: true };
+          }
+          return t;
+        });
+        return changed ? next : prev;
+      });
+    };
+    const id = setInterval(check, 20000);
+    check();
+    return () => clearInterval(id);
+  }, [notifEnabled, fireNotification]);
+
+  const requestNotifPermission = useCallback(async () => {
+    if (typeof Notification === "undefined") {
+      addToast("Notifications aren't supported in this browser.", "error");
+      return;
+    }
+    try {
+      const perm = await Notification.requestPermission();
+      setNotifPermission(perm);
+      if (perm === "granted") {
+        setNotifEnabled(true);
+        addToast("Notifications enabled.", "success");
+      } else {
+        addToast("Notifications blocked. In-app alerts will still fire.", "info");
+      }
+    } catch (e) {
+      addToast("Couldn't enable notifications here. In-app alerts will still fire.", "info");
+    }
+  }, [addToast]);
+
+  const handleToggleNotif = () => {
+    if (notifEnabled) {
+      setNotifEnabled(false);
+      return;
+    }
+    if (typeof Notification !== "undefined" && Notification.permission === "granted") {
+      setNotifEnabled(true);
+      addToast("Notifications enabled.", "success");
+      return;
+    }
+    requestNotifPermission();
+  };
+
+  /* ---------- voice assistant ---------- */
+  const getTimeGreeting = useCallback(() => {
+    const h = new Date().getHours();
+    if (h >= 5 && h < 12) return "Good morning";
+    if (h >= 12 && h < 17) return "Good afternoon";
+    if (h >= 17 && h < 21) return "Good evening";
+    return "Good night";
+  }, []);
+
+  const pickVoice = useCallback(() => {
+    if (typeof window === "undefined" || !window.speechSynthesis) return null;
+    const voices = window.speechSynthesis.getVoices();
+    if (!voices.length) return null;
+    const female = voices.find(
+      (v) =>
+        /female|samantha|victoria|zira|susan|karen|moira|tessa/i.test(v.name) &&
+        v.lang.startsWith("en")
+    );
+    const anyEnglish = voices.find((v) => v.lang.startsWith("en"));
+    return female || anyEnglish || voices[0];
+  }, []);
+
+  const speakGreeting = useCallback(() => {
+    if (typeof window === "undefined" || !window.speechSynthesis) return;
+    const text = `${getTimeGreeting()}, sir. Welcome. What's the plan for today?`;
+    try {
+      window.speechSynthesis.cancel();
+      const utter = new SpeechSynthesisUtterance(text);
+      const voice = pickVoice();
+      if (voice) utter.voice = voice;
+      utter.rate = 0.98;
+      utter.pitch = 1.05;
+      utter.volume = 1;
+      window.speechSynthesis.speak(utter);
+    } catch (e) {
+      /* speech synthesis unavailable in this browser */
+    }
+  }, [getTimeGreeting, pickVoice]);
+
+  // Greet once, automatically, as soon as the board has finished loading —
+  // this is what fires each time the app is opened.
+  useEffect(() => {
+    if (loading || !voiceEnabled || hasSpokenRef.current) return;
+    hasSpokenRef.current = true;
+    speakGreeting();
+  }, [loading, voiceEnabled, speakGreeting]);
+
+  // Safety net: some browsers hold speech back until the first tap/click/key —
+  // this plays the greeting on the first gesture if it hasn't fired yet.
+  useEffect(() => {
+    if (!voiceEnabled) return;
+    const tryOnGesture = () => {
+      if (hasSpokenRef.current) return;
+      hasSpokenRef.current = true;
+      speakGreeting();
+    };
+    window.addEventListener("pointerdown", tryOnGesture, { once: true });
+    window.addEventListener("keydown", tryOnGesture, { once: true });
+    return () => {
+      window.removeEventListener("pointerdown", tryOnGesture);
+      window.removeEventListener("keydown", tryOnGesture);
+    };
+  }, [voiceEnabled, speakGreeting]);
+
+  const handleToggleVoice = () => {
+    if (voiceEnabled) {
+      setVoiceEnabled(false);
+      if (typeof window !== "undefined" && window.speechSynthesis) {
+        window.speechSynthesis.cancel();
+      }
+    } else {
+      setVoiceEnabled(true);
+      speakGreeting();
+    }
+  };
+
+  /* ---------- panel (add / edit) ---------- */
+  const openNewPanel = () => setPanel({ open: true, mode: "new", draft: emptyDraft() });
+
+  const openEditPanel = (task) =>
+    setPanel({
+      open: true,
+      mode: "edit",
+      draft: {
+        id: task.id,
+        title: task.title,
+        notes: task.notes || "",
+        priority: task.priority,
+        category: task.category || "",
+        dueDate: task.dueDate || "",
+        dueTime: task.dueTime || "",
+        subtasks: task.subtasks.map((s) => ({ ...s })),
+      },
+    });
+
+  const closePanel = () => setPanel((p) => ({ ...p, open: false }));
+
+  useEffect(() => {
+    if (!panel.open) return;
+    const onKey = (e) => {
+      if (e.key === "Escape") closePanel();
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [panel.open]);
+
+  const updateDraftField = (field, value) =>
+    setPanel((p) => ({ ...p, draft: { ...p.draft, [field]: value } }));
+
+  const addDraftSubtask = () =>
+    setPanel((p) => ({
+      ...p,
+      draft: { ...p.draft, subtasks: [...p.draft.subtasks, { id: uid(), text: "", done: false }] },
+    }));
+
+  const updateDraftSubtask = (idx, text) =>
+    setPanel((p) => {
+      const subtasks = p.draft.subtasks.slice();
+      subtasks[idx] = { ...subtasks[idx], text };
+      return { ...p, draft: { ...p.draft, subtasks } };
+    });
+
+  const removeDraftSubtask = (idx) =>
+    setPanel((p) => {
+      const subtasks = p.draft.subtasks.slice();
+      subtasks.splice(idx, 1);
+      return { ...p, draft: { ...p.draft, subtasks } };
+    });
+
+  const saveDraft = () => {
+    const d = panel.draft;
+    if (!d.title.trim()) {
+      addToast("Give the strip a title first.", "error");
+      return;
+    }
+    const cleanSubtasks = d.subtasks
+      .filter((s) => s.text.trim())
+      .map((s) => ({ id: s.id || uid(), text: s.text.trim(), done: !!s.done }));
+
+    if (panel.mode === "new") {
+      const newTask = {
+        id: uid(),
+        title: d.title.trim(),
+        notes: d.notes.trim(),
+        priority: d.priority,
+        category: d.category.trim(),
+        dueDate: d.dueDate || null,
+        dueTime: d.dueTime || null,
+        subtasks: cleanSubtasks,
+        completed: false,
+        completedAt: null,
+        createdAt: Date.now(),
+        notified: false,
+      };
+      setTasks((t) => [newTask, ...t]);
+      addToast("Strip filed to the rack.", "success");
+    } else {
+      setTasks((t) =>
+        t.map((task) =>
+          task.id === d.id
+            ? {
+                ...task,
+                title: d.title.trim(),
+                notes: d.notes.trim(),
+                priority: d.priority,
+                category: d.category.trim(),
+                dueDate: d.dueDate || null,
+                dueTime: d.dueTime || null,
+                subtasks: cleanSubtasks,
+                notified: false,
+              }
+            : task
+        )
+      );
+      addToast("Strip updated.", "success");
+    }
+    closePanel();
+  };
+
+  /* ---------- task actions ---------- */
+  const completeTask = (taskId) => {
+    playChime();
+    setStampingId(taskId);
+    setTimeout(() => {
+      setTasks((t) =>
+        t.map((task) =>
+          task.id === taskId ? { ...task, completed: true, completedAt: Date.now() } : task
+        )
+      );
+      setStampingId(null);
+    }, 850);
+  };
+
+  const uncompleteTask = (taskId) =>
+    setTasks((t) =>
+      t.map((task) =>
+        task.id === taskId ? { ...task, completed: false, completedAt: null, notified: false } : task
+      )
+    );
+
+  const requestDelete = (taskId) => {
+    if (confirmDeleteId === taskId) {
+      setTasks((t) => t.filter((task) => task.id !== taskId));
+      setConfirmDeleteId(null);
+      addToast("Strip removed.", "info");
+    } else {
+      setConfirmDeleteId(taskId);
+      setTimeout(() => {
+        setConfirmDeleteId((id) => (id === taskId ? null : id));
+      }, 3000);
+    }
+  };
+
+  const toggleSubtask = (taskId, subtaskId) =>
+    setTasks((t) =>
+      t.map((task) =>
+        task.id === taskId
+          ? {
+              ...task,
+              subtasks: task.subtasks.map((s) =>
+                s.id === subtaskId ? { ...s, done: !s.done } : s
+              ),
+            }
+          : task
+      )
+    );
+
+  const toggleExpand = (taskId) =>
+    setExpandedIds((prev) => {
+      const next = new Set(prev);
+      next.has(taskId) ? next.delete(taskId) : next.add(taskId);
+      return next;
+    });
+
+  const togglePriorityFilter = (p) =>
+    setPriorityFilter((prev) => {
+      const next = new Set(prev);
+      next.has(p) ? next.delete(p) : next.add(p);
+      return next;
+    });
+
+  /* ---------- derived data ---------- */
+  const categories = useMemo(
+    () => Array.from(new Set(tasks.map((t) => t.category).filter(Boolean))),
+    [tasks]
+  );
+
+  const filteredActive = useMemo(() => {
+    return tasks
+      .filter((t) => !t.completed)
+      .filter((t) => priorityFilter.size === 0 || priorityFilter.has(t.priority))
+      .filter((t) => matchesSearch(t, search))
+      .sort((a, b) => {
+        const ad = a.dueDate ? new Date(`${a.dueDate}T${a.dueTime || "23:59"}`).getTime() : Infinity;
+        const bd = b.dueDate ? new Date(`${b.dueDate}T${b.dueTime || "23:59"}`).getTime() : Infinity;
+        if (ad !== bd) return ad - bd;
+        return PRIORITY_ORDER[a.priority] - PRIORITY_ORDER[b.priority];
+      });
+  }, [tasks, priorityFilter, search]);
+
+  const filteredCleared = useMemo(() => {
+    return tasks
+      .filter((t) => t.completed)
+      .filter((t) => priorityFilter.size === 0 || priorityFilter.has(t.priority))
+      .filter((t) => matchesSearch(t, search))
+      .sort((a, b) => (b.completedAt || 0) - (a.completedAt || 0));
+  }, [tasks, priorityFilter, search]);
+
+  const totalCount = tasks.length;
+  const activeCount = tasks.filter((t) => !t.completed).length;
+  const clearedCount = tasks.filter((t) => t.completed).length;
+  const clearedPct = totalCount ? Math.round((clearedCount / totalCount) * 100) : 0;
+
+  const showActiveSection = statusFilter !== "cleared";
+  const showClearedSection = statusFilter !== "active";
+  const clearedExpanded = clearedOpen || statusFilter === "cleared";
+
+  /* ---------------------------------------------------------------- */
+
+  return (
+    <div className="tower-app">
+      <style>{CSS}</style>
+
+      <div className="tower-shell">
+        <header className="tower-header">
+          <div className="brand">
+            <Radio size={24} strokeWidth={1.5} />
+            <div>
+              <h1>Tower</h1>
+              <p className="tagline">Clearance for your day</p>
+            </div>
+          </div>
+          <div className="header-right">
+            <div className="clock">
+              <span className="clock-time">{formatClock(now)}</span>
+              <span className="clock-date">{formatClockDate(now)}</span>
+            </div>
+            <div className="header-controls">
+              <button
+                type="button"
+                className={`icon-toggle${soundEnabled ? " on" : ""}`}
+                onClick={() => setSoundEnabled((v) => !v)}
+                aria-label={soundEnabled ? "Mute completion sound" : "Unmute completion sound"}
+                title={soundEnabled ? "Sound on" : "Sound off"}
+              >
+                {soundEnabled ? <Volume2 size={17} /> : <VolumeX size={17} />}
+              </button>
+              <button
+                type="button"
+                className={`icon-toggle${notifEnabled ? " on" : ""}`}
+                onClick={handleToggleNotif}
+                aria-label={notifEnabled ? "Disable notifications" : "Enable notifications"}
+                title={notifEnabled ? "Notifications on" : "Notifications off"}
+              >
+                {notifEnabled ? <Bell size={17} /> : <BellOff size={17} />}
+              </button>
+              <button
+                type="button"
+                className={`icon-toggle${voiceEnabled ? " on" : ""}`}
+                onClick={handleToggleVoice}
+                aria-label={voiceEnabled ? "Disable voice greeting" : "Enable voice greeting"}
+                title={voiceEnabled ? "Voice greeting on — tap to replay" : "Voice greeting off"}
+              >
+                {voiceEnabled ? <Mic size={17} /> : <MicOff size={17} />}
+              </button>
+            </div>
+          </div>
+        </header>
+
+        <div className="stats-row">
+          <div className="radar-stat">
+            <RadarRing pct={clearedPct} />
+            <span>cleared</span>
+          </div>
+          <span className="stat-pill">{activeCount} active</span>
+          <span className="stat-pill">{clearedCount} cleared</span>
+        </div>
+
+        <div className="controls-row">
+          <div className="search-field">
+            <Search size={15} />
+            <input
+              type="text"
+              placeholder="Search strips…"
+              value={search}
+              onChange={(e) => setSearch(e.target.value)}
+              aria-label="Search strips"
+            />
+          </div>
+
+          <div className="tabs" role="tablist">
+            {[
+              { id: "all", label: "All", count: totalCount },
+              { id: "active", label: "Active", count: activeCount },
+              { id: "cleared", label: "Cleared", count: clearedCount },
+            ].map((tab) => (
+              <button
+                key={tab.id}
+                type="button"
+                role="tab"
+                aria-selected={statusFilter === tab.id}
+                className={`tab${statusFilter === tab.id ? " active" : ""}`}
+                onClick={() => setStatusFilter(tab.id)}
+              >
+                {tab.label} <span className="tab-count">{tab.count}</span>
+              </button>
+            ))}
+          </div>
+
+          <div className="priority-filters">
+            {["high", "medium", "low"].map((p) => (
+              <button
+                key={p}
+                type="button"
+                className={`priority-chip${priorityFilter.has(p) ? " active" : ""}`}
+                style={{ "--chip-color": PRIORITY[p].color }}
+                onClick={() => togglePriorityFilter(p)}
+                aria-pressed={priorityFilter.has(p)}
+              >
+                <span className="dot" /> {PRIORITY[p].label}
+              </button>
+            ))}
+          </div>
+
+          <button type="button" className="btn-primary" onClick={openNewPanel}>
+            <Plus size={16} /> New Strip
+          </button>
+        </div>
+
+        <main className="rack-area">
+          {loading && (
+            <div className="loading-row">
+              <Loader2 size={18} className="animate-spin" /> Loading the board…
+            </div>
+          )}
+
+          {!loading && totalCount === 0 && <EmptyState onNew={openNewPanel} />}
+
+          {!loading && totalCount > 0 && (
+            <>
+              {showActiveSection && (
+                <section>
+                  <h2 className="section-label">
+                    Rack <span className="count">{filteredActive.length}</span>
+                  </h2>
+                  {filteredActive.length === 0 ? (
+                    <p className="empty-note">
+                      {search
+                        ? `No strips match "${search}".`
+                        : "Nothing active. Nice work — or file a new strip."}
+                    </p>
+                  ) : (
+                    <div className="rack">
+                      {filteredActive.map((task) => (
+                        <StripCard
+                          key={task.id}
+                          task={task}
+                          now={now}
+                          expanded={expandedIds.has(task.id)}
+                          stamping={stampingId === task.id}
+                          confirmingDelete={confirmDeleteId === task.id}
+                          onToggleExpand={toggleExpand}
+                          onComplete={completeTask}
+                          onUncomplete={uncompleteTask}
+                          onEdit={openEditPanel}
+                          onDelete={requestDelete}
+                          onToggleSubtask={toggleSubtask}
+                        />
+                      ))}
+                    </div>
+                  )}
+                </section>
+              )}
+
+              {showClearedSection && (clearedCount > 0 || statusFilter === "cleared") && (
+                <section>
+                  <button
+                    type="button"
+                    className="section-label collapsible"
+                    onClick={() => setClearedOpen((o) => !o)}
+                    aria-expanded={clearedExpanded}
+                  >
+                    {clearedExpanded ? <ChevronDown size={16} /> : <ChevronRight size={16} />}
+                    Cleared <span className="count">{filteredCleared.length}</span>
+                  </button>
+                  {clearedExpanded &&
+                    (filteredCleared.length === 0 ? (
+                      <p className="empty-note">No strips cleared yet.</p>
+                    ) : (
+                      <div className="rack cleared-rack">
+                        {filteredCleared.map((task) => (
+                          <StripCard
+                            key={task.id}
+                            task={task}
+                            cleared
+                            now={now}
+                            expanded={expandedIds.has(task.id)}
+                            stamping={false}
+                            confirmingDelete={confirmDeleteId === task.id}
+                            onToggleExpand={toggleExpand}
+                            onComplete={completeTask}
+                            onUncomplete={uncompleteTask}
+                            onEdit={openEditPanel}
+                            onDelete={requestDelete}
+                            onToggleSubtask={toggleSubtask}
+                          />
+                        ))}
+                      </div>
+                    ))}
+                </section>
+              )}
+            </>
+          )}
+        </main>
+      </div>
+
+      {panel.open && (
+        <div
+          className="panel-overlay"
+          onMouseDown={(e) => {
+            if (e.target === e.currentTarget) closePanel();
+          }}
+        >
+          <div className="panel" role="dialog" aria-modal="true" aria-label={panel.mode === "new" ? "New strip" : "Edit strip"}>
+            <div className="panel-header">
+              <h2>{panel.mode === "new" ? "New Strip" : "Edit Strip"}</h2>
+              <button type="button" className="icon-btn" onClick={closePanel} aria-label="Close">
+                <X size={18} />
+              </button>
+            </div>
+
+            <div className="panel-body">
+              <label className="field">
+                <span>Title</span>
+                <input
+                  type="text"
+                  autoFocus
+                  value={panel.draft.title}
+                  onChange={(e) => updateDraftField("title", e.target.value)}
+                  placeholder="What needs doing?"
+                />
+              </label>
+
+              <label className="field">
+                <span>Notes</span>
+                <textarea
+                  rows={3}
+                  value={panel.draft.notes}
+                  onChange={(e) => updateDraftField("notes", e.target.value)}
+                  placeholder="Any detail worth remembering"
+                />
+              </label>
+
+              <div className="field">
+                <span>Priority</span>
+                <div className="priority-picker">
+                  {["high", "medium", "low"].map((p) => (
+                    <button
+                      key={p}
+                      type="button"
+                      className={`priority-pick${panel.draft.priority === p ? " active" : ""}`}
+                      style={{ "--chip-color": PRIORITY[p].color }}
+                      onClick={() => updateDraftField("priority", p)}
+                    >
+                      {PRIORITY[p].label}
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              <label className="field">
+                <span>Category</span>
+                <input
+                  type="text"
+                  value={panel.draft.category}
+                  onChange={(e) => updateDraftField("category", e.target.value)}
+                  placeholder="Work, errand, health…"
+                  list="tower-categories"
+                />
+                <datalist id="tower-categories">
+                  {categories.map((c) => (
+                    <option key={c} value={c} />
+                  ))}
+                </datalist>
+              </label>
+
+              <div className="field-row">
+                <label className="field">
+                  <span>Due date</span>
+                  <input
+                    type="date"
+                    value={panel.draft.dueDate}
+                    onChange={(e) => updateDraftField("dueDate", e.target.value)}
+                  />
+                </label>
+                <label className="field">
+                  <span>Due time</span>
+                  <input
+                    type="time"
+                    value={panel.draft.dueTime}
+                    onChange={(e) => updateDraftField("dueTime", e.target.value)}
+                  />
+                </label>
+              </div>
+
+              <div className="field">
+                <span>
+                  Waypoints <em>(subtasks)</em>
+                </span>
+                {panel.draft.subtasks.map((s, idx) => (
+                  <div className="waypoint-row" key={s.id || idx}>
+                    <input
+                      type="text"
+                      value={s.text}
+                      placeholder={`Waypoint ${idx + 1}`}
+                      onChange={(e) => updateDraftSubtask(idx, e.target.value)}
+                    />
+                    <button
+                      type="button"
+                      onClick={() => removeDraftSubtask(idx)}
+                      aria-label="Remove waypoint"
+                    >
+                      <X size={14} />
+                    </button>
+                  </div>
+                ))}
+                <button type="button" className="add-waypoint-btn" onClick={addDraftSubtask}>
+                  <Plus size={13} /> Add waypoint
+                </button>
+              </div>
+            </div>
+
+            <div className="panel-footer">
+              <button type="button" className="btn-secondary" onClick={closePanel}>
+                Cancel
+              </button>
+              <button type="button" className="btn-primary" onClick={saveDraft}>
+                File Strip
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      <ToastStack toasts={toasts} />
+    </div>
+  );
+}
+
+/* ---------------------------------------------------------------- */
+/* Styles                                                             */
+/* ---------------------------------------------------------------- */
+
+const CSS = `
+@import url('https://fonts.googleapis.com/css2?family=Big+Shoulders+Display:wght@600;700;800&family=IBM+Plex+Mono:wght@400;500&family=IBM+Plex+Sans:wght@400;500;600;700&display=swap');
+
+.tower-app {
+  --ink: #0B0E14;
+  --panel: #12181F;
+  --panel-2: #1A2129;
+  --line: #2A323D;
+  --paper: #F3EEE2;
+  --paper-line: #D9D2BE;
+  --ink-on-paper: #1C1B17;
+  --muted-on-paper: #7A7364;
+  --text: #ECE7DC;
+  --text-dim: #8B93A7;
+  --amber: #FFB020;
+  --red: #FF5A5F;
+  --green: #35D07F;
+
+  min-height: 100vh;
+  background: radial-gradient(ellipse 1200px 700px at 50% -10%, #151C26 0%, #0B0E14 55%);
+  color: var(--text);
+  font-family: 'IBM Plex Sans', sans-serif;
+  padding-bottom: 60px;
+  position: relative;
+}
+
+.tower-app * { box-sizing: border-box; }
+
+.tower-app button {
+  font-family: inherit;
+  cursor: pointer;
+  background: none;
+  border: none;
+  color: inherit;
+}
+
+.tower-app button:focus-visible,
+.tower-app input:focus-visible,
+.tower-app textarea:focus-visible {
+  outline: 2px solid var(--amber);
+  outline-offset: 2px;
+}
+
+.tower-shell {
+  max-width: 900px;
+  margin: 0 auto;
+  padding: 28px 20px 0;
+}
+
+/* ---------- header ---------- */
+
+.tower-header {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 16px;
+  padding-bottom: 18px;
+  border-bottom: 1px solid var(--line);
+  flex-wrap: wrap;
+}
+
+.brand { display: flex; align-items: center; gap: 10px; color: var(--amber); }
+
+.brand h1 {
+  font-family: 'Big Shoulders Display', sans-serif;
+  font-weight: 800;
+  font-size: 30px;
+  letter-spacing: 1px;
+  text-transform: uppercase;
+  color: var(--text);
+  margin: 0;
+  line-height: 1;
+}
+
+.tagline {
+  font-family: 'IBM Plex Mono', monospace;
+  font-size: 10px;
+  letter-spacing: 1.5px;
+  text-transform: uppercase;
+  color: var(--text-dim);
+  margin: 4px 0 0;
+}
+
+.header-right { display: flex; align-items: center; gap: 18px; }
+
+.clock { text-align: right; font-family: 'IBM Plex Mono', monospace; }
+.clock-time {
+  display: block;
+  font-size: 20px;
+  font-weight: 500;
+  font-variant-numeric: tabular-nums;
+  color: var(--text);
+}
+.clock-date { display: block; font-size: 10.5px; color: var(--text-dim); margin-top: 2px; }
+
+.header-controls { display: flex; gap: 6px; }
+
+.icon-toggle {
+  width: 34px; height: 34px;
+  display: flex; align-items: center; justify-content: center;
+  border-radius: 8px;
+  border: 1px solid var(--line);
+  color: var(--text-dim);
+  transition: all .15s ease;
+}
+.icon-toggle.on { color: var(--ink); background: var(--amber); border-color: var(--amber); }
+.icon-toggle:hover:not(.on) { border-color: var(--amber); color: var(--amber); }
+
+/* ---------- stats ---------- */
+
+.stats-row {
+  display: flex; align-items: center; gap: 14px;
+  padding: 16px 0;
+  flex-wrap: wrap;
+}
+.radar-stat { display: flex; align-items: center; gap: 8px; font-family: 'IBM Plex Mono', monospace; font-size: 11px; color: var(--text-dim); text-transform: uppercase; letter-spacing: 1px; }
+.radar-ring { position: relative; display: inline-flex; align-items: center; justify-content: center; }
+.radar-ring-label {
+  position: absolute; inset: 0; display: flex; align-items: center; justify-content: center;
+  font-family: 'IBM Plex Mono', monospace; font-size: 9px; color: var(--text);
+}
+.stat-pill {
+  font-family: 'IBM Plex Mono', monospace;
+  font-size: 11px; text-transform: uppercase; letter-spacing: .5px;
+  color: var(--text-dim);
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  padding: 5px 10px;
+}
+
+/* ---------- controls ---------- */
+
+.controls-row {
+  display: flex; align-items: center; gap: 10px; flex-wrap: wrap;
+  padding-bottom: 20px;
+}
+
+.search-field {
+  display: flex; align-items: center; gap: 8px;
+  background: var(--panel-2);
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  padding: 8px 12px;
+  color: var(--text-dim);
+  min-width: 180px;
+  flex: 1 1 180px;
+}
+.search-field input {
+  background: none; border: none; color: var(--text);
+  font-family: 'IBM Plex Mono', monospace; font-size: 13px;
+  width: 100%;
+}
+.search-field input::placeholder { color: var(--text-dim); }
+.search-field input:focus { outline: none; }
+
+.tabs { display: flex; gap: 4px; background: var(--panel-2); border: 1px solid var(--line); border-radius: 8px; padding: 3px; }
+.tab {
+  font-size: 12.5px; font-weight: 500; padding: 6px 10px; border-radius: 6px; color: var(--text-dim);
+  display: flex; align-items: center; gap: 5px;
+}
+.tab.active { background: var(--amber); color: var(--ink); }
+.tab-count { font-family: 'IBM Plex Mono', monospace; font-size: 10.5px; opacity: .8; }
+
+.priority-filters { display: flex; gap: 6px; }
+.priority-chip {
+  display: flex; align-items: center; gap: 6px;
+  font-size: 12px; padding: 6px 10px;
+  border: 1px solid var(--line); border-radius: 6px;
+  color: var(--text-dim);
+}
+.priority-chip .dot { width: 7px; height: 7px; border-radius: 50%; background: var(--chip-color); }
+.priority-chip.active { border-color: var(--chip-color); color: var(--text); background: color-mix(in srgb, var(--chip-color) 14%, transparent); }
+
+.btn-primary {
+  display: flex; align-items: center; gap: 6px;
+  background: var(--amber); color: var(--ink);
+  font-weight: 600; font-size: 13px;
+  padding: 10px 16px; border-radius: 8px;
+  white-space: nowrap;
+  transition: filter .15s ease;
+}
+.btn-primary:hover { filter: brightness(1.08); }
+
+.btn-secondary {
+  font-size: 13px; font-weight: 500; color: var(--text-dim);
+  padding: 10px 16px; border-radius: 8px; border: 1px solid var(--line);
+}
+.btn-secondary:hover { color: var(--text); border-color: var(--text-dim); }
+
+/* ---------- rack / sections ---------- */
+
+.rack-area { display: flex; flex-direction: column; gap: 26px; }
+
+.section-label {
+  font-family: 'Big Shoulders Display', sans-serif;
+  font-weight: 700; font-size: 14px; letter-spacing: 1.5px; text-transform: uppercase;
+  color: var(--text-dim);
+  display: flex; align-items: center; gap: 6px;
+  margin: 0 0 12px;
+}
+.section-label .count { font-family: 'IBM Plex Mono', monospace; font-size: 11px; color: var(--text-dim); }
+.section-label.collapsible { width: 100%; text-align: left; }
+
+.empty-note { color: var(--text-dim); font-size: 13.5px; padding: 6px 0; }
+
+.loading-row { display: flex; align-items: center; gap: 8px; color: var(--text-dim); font-size: 13.5px; padding: 30px 0; }
+
+.rack { display: flex; flex-direction: column; gap: 12px; }
+.cleared-rack { opacity: .92; }
+
+/* ---------- strip card ---------- */
+
+.strip-card {
+  position: relative;
+  display: flex;
+  background: var(--paper);
+  color: var(--ink-on-paper);
+  border-radius: 4px;
+  overflow: hidden;
+  box-shadow: 0 3px 10px rgba(0,0,0,.28);
+  transform: rotate(var(--tilt));
+  transition: transform .18s ease, box-shadow .18s ease;
+}
+.strip-card:hover { transform: rotate(0deg); box-shadow: 0 5px 16px rgba(0,0,0,.35); }
+.strip-card.is-cleared { background: #E9E4D6; }
+.strip-card.is-overdue { box-shadow: 0 3px 10px rgba(0,0,0,.28), inset 0 0 0 1.5px rgba(255,90,95,.45); }
+
+.strip-tab {
+  width: 10px; flex-shrink: 0;
+  background: var(--tab-color);
+  display: flex; justify-content: center; padding-top: 8px;
+}
+.strip-hole { width: 5px; height: 5px; border-radius: 50%; background: rgba(0,0,0,.35); }
+
+.strip-body { flex: 1; padding: 12px 14px; min-width: 0; }
+
+.strip-top-row { display: flex; align-items: flex-start; justify-content: space-between; gap: 10px; }
+
+.strip-title {
+  font-size: 15px; font-weight: 600; text-align: left;
+  line-height: 1.3;
+  border-bottom: 1px dashed transparent;
+}
+.strip-title:hover { border-bottom-color: var(--muted-on-paper); }
+.is-cleared .strip-title { text-decoration: line-through; color: var(--muted-on-paper); }
+
+.strip-actions { display: flex; align-items: center; gap: 6px; flex-shrink: 0; }
+
+.icon-btn { width: 26px; height: 26px; display: flex; align-items: center; justify-content: center; border-radius: 6px; color: var(--muted-on-paper); }
+.icon-btn:hover { background: rgba(0,0,0,.06); }
+
+.delete-btn.confirming { background: var(--red); color: #fff; animation: pulse-delete 1s ease-in-out infinite; }
+@keyframes pulse-delete { 0%,100% { opacity: 1; } 50% { opacity: .7; } }
+
+.clear-btn {
+  width: 26px; height: 26px; border-radius: 50%;
+  border: 1.5px solid var(--muted-on-paper);
+  display: flex; align-items: center; justify-content: center;
+  color: transparent;
+  transition: all .15s ease;
+}
+.clear-btn:hover { border-color: var(--green); color: var(--green); }
+.clear-btn.is-checked { background: var(--green); border-color: var(--green); color: #fff; }
+
+.strip-meta-row { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 8px; }
+.meta-chip {
+  display: flex; align-items: center; gap: 4px;
+  font-family: 'IBM Plex Mono', monospace;
+  font-size: 10.5px; text-transform: uppercase; letter-spacing: .4px;
+  color: var(--muted-on-paper);
+  background: rgba(0,0,0,.045);
+  border-radius: 4px; padding: 3px 7px;
+}
+.meta-chip.overdue { color: var(--red); background: rgba(255,90,95,.12); }
+.priority-tag { font-weight: 600; background: none; padding-left: 0; }
+.waypoint-toggle:hover { color: var(--ink-on-paper); }
+
+.strip-notes { font-size: 12.5px; color: var(--muted-on-paper); margin: 8px 0 0; line-height: 1.4; }
+
+.waypoint-progress { margin-top: 9px; }
+.waypoint-progress-track { height: 3px; background: var(--paper-line); border-radius: 2px; overflow: hidden; }
+.waypoint-progress-fill { height: 100%; background: var(--green); border-radius: 2px; transition: width .2s ease; }
+
+.waypoint-list { list-style: none; margin: 10px 0 0; padding: 0; display: flex; flex-direction: column; gap: 6px; }
+.waypoint-list li { display: flex; align-items: center; gap: 8px; font-size: 12.5px; }
+.waypoint-check {
+  width: 16px; height: 16px; border-radius: 4px; border: 1.5px solid var(--muted-on-paper);
+  display: flex; align-items: center; justify-content: center; color: #fff; flex-shrink: 0;
+}
+.waypoint-check.done { background: var(--green); border-color: var(--green); }
+.waypoint-list span.done { text-decoration: line-through; color: var(--muted-on-paper); }
+
+.stamp {
+  position: absolute; top: 10px; right: 16px;
+  font-family: 'Big Shoulders Display', sans-serif;
+  font-weight: 800; font-size: 20px; letter-spacing: 2px;
+  color: var(--green);
+  border: 3px solid var(--green);
+  border-radius: 4px; padding: 2px 10px;
+  transform: rotate(-9deg) scale(0.6);
+  opacity: 0;
+  animation: stamp-in .5s cubic-bezier(.34,1.56,.64,1) forwards;
+  pointer-events: none;
+  mix-blend-mode: multiply;
+}
+@keyframes stamp-in {
+  0% { transform: rotate(-9deg) scale(2.2); opacity: 0; }
+  60% { transform: rotate(-9deg) scale(.92); opacity: 1; }
+  100% { transform: rotate(-9deg) scale(1); opacity: 1; }
+}
+
+/* ---------- empty state ---------- */
+
+.empty-state {
+  display: flex; flex-direction: column; align-items: center; text-align: center;
+  gap: 8px; padding: 70px 20px; color: var(--text-dim);
+}
+.empty-state h2 { font-family: 'Big Shoulders Display', sans-serif; font-size: 22px; color: var(--text); margin: 10px 0 0; text-transform: uppercase; letter-spacing: .5px; }
+.empty-state p { font-size: 13.5px; margin: 0 0 10px; }
+
+/* ---------- panel ---------- */
+
+.panel-overlay {
+  position: fixed; inset: 0; background: rgba(6,8,12,.6);
+  display: flex; justify-content: flex-end; z-index: 50;
+  backdrop-filter: blur(2px);
+}
+.panel {
+  width: 420px; max-width: 100%; height: 100%;
+  background: var(--panel); border-left: 1px solid var(--line);
+  display: flex; flex-direction: column;
+}
+.panel-header { display: flex; align-items: center; justify-content: space-between; padding: 18px 20px; border-bottom: 1px solid var(--line); }
+.panel-header h2 { font-family: 'Big Shoulders Display', sans-serif; font-size: 18px; letter-spacing: .5px; text-transform: uppercase; margin: 0; }
+
+.panel-body { flex: 1; overflow-y: auto; padding: 18px 20px; display: flex; flex-direction: column; gap: 16px; }
+
+.field { display: flex; flex-direction: column; gap: 6px; }
+.field > span { font-size: 11px; text-transform: uppercase; letter-spacing: .8px; color: var(--text-dim); font-family: 'IBM Plex Mono', monospace; }
+.field > span em { text-transform: none; font-style: normal; opacity: .7; }
+.field input, .field textarea {
+  background: var(--panel-2); border: 1px solid var(--line); border-radius: 7px;
+  padding: 9px 11px; color: var(--text); font-size: 14px; font-family: 'IBM Plex Sans', sans-serif;
+  resize: vertical;
+}
+.field input:focus, .field textarea:focus { outline: none; border-color: var(--amber); }
+
+.field-row { display: flex; gap: 12px; }
+.field-row .field { flex: 1; }
+
+.priority-picker { display: flex; gap: 8px; }
+.priority-pick {
+  flex: 1; padding: 9px 0; border-radius: 7px; border: 1px solid var(--line);
+  font-size: 12.5px; font-weight: 500; color: var(--text-dim);
+}
+.priority-pick.active { border-color: var(--chip-color); color: var(--ink); background: var(--chip-color); }
+
+.waypoint-row { display: flex; align-items: center; gap: 6px; margin-bottom: 6px; }
+.waypoint-row input {
+  flex: 1; background: var(--panel-2); border: 1px solid var(--line); border-radius: 6px;
+  padding: 7px 10px; color: var(--text); font-size: 13px;
+}
+.waypoint-row input:focus { outline: none; border-color: var(--amber); }
+.waypoint-row button { color: var(--text-dim); padding: 4px; }
+.waypoint-row button:hover { color: var(--red); }
+
+.add-waypoint-btn { display: flex; align-items: center; gap: 5px; font-size: 12.5px; color: var(--amber); padding: 4px 0; }
+
+.panel-footer { display: flex; justify-content: flex-end; gap: 10px; padding: 16px 20px; border-top: 1px solid var(--line); }
+
+/* ---------- toasts ---------- */
+
+.toast-stack {
+  position: fixed; top: 18px; right: 18px; z-index: 100;
+  display: flex; flex-direction: column; gap: 8px; max-width: 320px;
+}
+.toast {
+  background: var(--paper); color: var(--ink-on-paper);
+  border-radius: 6px; padding: 10px 14px;
+  font-size: 13px; font-weight: 500;
+  box-shadow: 0 6px 18px rgba(0,0,0,.35);
+  border-left: 3px solid var(--green);
+  animation: toast-in .2s ease;
+}
+.toast-error { border-left-color: var(--red); }
+.toast-info { border-left-color: var(--amber); }
+.toast-due { border-left-color: var(--amber); }
+@keyframes toast-in { from { transform: translateY(-8px); opacity: 0; } to { transform: translateY(0); opacity: 1; } }
+
+/* ---------- responsive ---------- */
+
+@media (max-width: 640px) {
+  .tower-shell { padding: 20px 14px 0; }
+  .tower-header { flex-direction: column; }
+  .header-right { width: 100%; justify-content: space-between; }
+  .controls-row { flex-direction: column; align-items: stretch; }
+  .tabs, .priority-filters { justify-content: space-between; }
+  .panel-overlay { align-items: flex-end; }
+  .panel { width: 100%; height: 88vh; border-left: none; border-top: 1px solid var(--line); border-radius: 14px 14px 0 0; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .tower-app * { animation-duration: .01ms !important; transition-duration: .01ms !important; }
+}
+`;
